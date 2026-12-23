@@ -280,6 +280,39 @@ fn stop_running_processes() {
     std::thread::sleep(std::time::Duration::from_millis(250));
 }
 
+const WINUSB_INF_CONTENT: &str = r#"; PreSonus AudioBox 44VSL Custom - WinUSB Binding INF
+[Version]
+Signature   = "$Windows NT$"
+Class       = USBDevice
+ClassGUID   = {88BAE032-5A81-49f0-BC3D-A4FF138216D6}
+Provider    = %ManufacturerName%
+DriverVer   = 12/24/2026,1.0.0.0
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceName% = USB_Install, USB\VID_194F&PID_0102
+
+[USB_Install]
+Include = winusb.inf
+Needs   = WINUSB.NT
+
+[USB_Install.Services]
+Include = winusb.inf
+Needs   = WINUSB.NT.Services
+
+[USB_Install.HW]
+AddReg = Dev_AddReg
+
+[Dev_AddReg]
+HKR,,DeviceInterfaceGUIDs,0x10000,"{4456534C-4153-494F-8000-0000194F0102}"
+
+[Strings]
+ManufacturerName = "44vsl Custom"
+DeviceName       = "PreSonus AudioBox 44VSL (WinUSB)"
+"#;
+
 fn do_install() -> Result<(), String> {
     if BIN_DAEMON.is_empty() || BIN_UI.is_empty() || BIN_ASIO.is_empty() {
         return Err("Embedded release binaries are empty. Build workspace in --release first.".into());
@@ -300,6 +333,17 @@ fn do_install() -> Result<(), String> {
     std::fs::write(&asio_dst, BIN_ASIO).map_err(|e| format!("Gagal menulis 44vsl_asio.dll: {e}"))?;
     if let Ok(self_exe) = std::env::current_exe() {
         let _ = std::fs::copy(self_exe, &unins_dst);
+    }
+
+    // Install WinUSB INF binding for VID_194F&PID_0102
+    let drv_dir = dir.join("driver");
+    let _ = std::fs::create_dir_all(&drv_dir);
+    let inf_path = drv_dir.join("44vsl_winusb.inf");
+    if std::fs::write(&inf_path, WINUSB_INF_CONTENT).is_ok() {
+        let _ = std::process::Command::new("pnputil")
+            .args(["/add-driver", &inf_path.to_string_lossy(), "/install"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
     }
 
     // Register COM + ASIO
@@ -361,6 +405,16 @@ fn do_install() -> Result<(), String> {
 
 fn do_uninstall() -> Result<(), String> {
     stop_running_processes();
+
+    let inf_path = PathBuf::from(INSTALL_DIR)
+        .join("driver")
+        .join("44vsl_winusb.inf");
+    if inf_path.exists() {
+        let _ = std::process::Command::new("pnputil")
+            .args(["/delete-driver", &inf_path.to_string_lossy(), "/uninstall", "/force"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
 
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CLASSES_ROOT, PCWSTR(to_wide(&format!("CLSID\\{CLSID_STR}")).as_ptr()));
