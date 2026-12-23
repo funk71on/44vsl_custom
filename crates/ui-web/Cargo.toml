@@ -1,0 +1,17 @@
+[package]
+name = "ui-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "44vsl_ui"
+path = "src/main.rs"
+
+[dependencies]
+shared-ipc.workspace = true
+windows.workspace = true
+tiny_http = "0.12"
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

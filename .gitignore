@@ -1,0 +1,28 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Keep Cargo.lock for binary/application workspace reproducibility (uncomment to ignore)
+# Cargo.lock
+
+# Windows / MSVC
+*.exe
+*.dll
+*.lib
+*.exp
+*.ilk
+*.obj
+Thumbs.db
+desktop.ini
+
+# IDE / Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs & temporary files
+*.log
+.DS_Store

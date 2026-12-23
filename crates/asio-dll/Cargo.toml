@@ -1,0 +1,13 @@
+[package]
+name = "asio-dll"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "44vsl_asio"
+crate-type = ["cdylib"]
+
+[dependencies]
+shared-ipc.workspace = true
+windows.workspace = true
