@@ -184,7 +184,7 @@ fn find_winusb_interface_guid(vid_pid_pattern: &str) -> Option<GUID> {
                 .to_ascii_uppercase()
                 .contains(vid_pid_pattern)
             {
-                let hkey: HKEY = unsafe {
+                if let Ok(hkey) = unsafe {
                     SetupDiOpenDevRegKey(
                         dev_info,
                         &dev_data,
@@ -193,37 +193,31 @@ fn find_winusb_interface_guid(vid_pid_pattern: &str) -> Option<GUID> {
                         DIREG_DEV,
                         KEY_READ.0,
                     )
-                }
-                .ok()?;
-
-                let mut reg_type = REG_VALUE_TYPE::default();
-                let mut guid_buf = [0u8; 512];
-                let mut guid_len = guid_buf.len() as u32;
-                let status = unsafe {
-                    RegQueryValueExW(
-                        hkey,
-                        w!("DeviceInterfaceGUIDs"),
-                        None,
-                        Some(&mut reg_type),
-                        Some(guid_buf.as_mut_ptr()),
-                        Some(&mut guid_len),
-                    )
-                };
-                unsafe {
-                    let _ = RegCloseKey(hkey);
-                }
-
-                if status.is_ok() && guid_len >= 2 {
-                    let u16_slice = unsafe {
-                        std::slice::from_raw_parts(
-                            guid_buf.as_ptr() as *const u16,
-                            (guid_len as usize) / 2,
+                } {
+                    let mut reg_type = REG_VALUE_TYPE::default();
+                    let mut guid_u16 = [0u16; 256];
+                    let mut guid_len = (guid_u16.len() * 2) as u32;
+                    let status = unsafe {
+                        RegQueryValueExW(
+                            hkey,
+                            w!("DeviceInterfaceGUIDs"),
+                            None,
+                            Some(&mut reg_type),
+                            Some(guid_u16.as_mut_ptr() as *mut u8),
+                            Some(&mut guid_len),
                         )
                     };
-                    let guid_str = utf16_z_to_string(u16_slice);
-                    let wide: Vec<u16> = guid_str.encode_utf16().chain(std::iter::once(0)).collect();
-                    if let Ok(guid) = unsafe { CLSIDFromString(PCWSTR(wide.as_ptr())) } {
-                        return Some(guid);
+                    unsafe {
+                        let _ = RegCloseKey(hkey);
+                    }
+
+                    if status.is_ok() && guid_len >= 2 {
+                        let u16_count = (guid_len as usize / 2).min(guid_u16.len());
+                        let guid_str = utf16_z_to_string(&guid_u16[..u16_count]);
+                        let wide: Vec<u16> = guid_str.encode_utf16().chain(std::iter::once(0)).collect();
+                        if let Ok(guid) = unsafe { CLSIDFromString(PCWSTR(wide.as_ptr())) } {
+                            return Some(guid);
+                        }
                     }
                 }
             }
@@ -272,7 +266,8 @@ fn open_by_interface_guid(guid: &GUID, vid_pid_pattern: &str) -> Result<WinUsbDe
             continue;
         }
 
-        let mut buffer = vec![0u8; required_size as usize];
+        let word_count = ((required_size as usize) + 3) / 4;
+        let mut buffer = vec![0u32; word_count];
         let detail_ptr = buffer.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
         unsafe {
             (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;

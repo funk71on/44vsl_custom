@@ -116,7 +116,7 @@ fn spawn_hardware_sync_thread(
                     }
                 }
 
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(350));
             }
         })
         .expect("spawn 44vsl-uac2-sync thread")

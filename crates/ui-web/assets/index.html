@@ -734,7 +734,7 @@ function drawScope(samples, sampleRate, trigLvl) {
 }
 
 function applyState(s) {
-  streamIsActive = Boolean(s.stream_active);
+  const streamIsActive = Boolean(s.stream_active);
   document.getElementById("led-daemon").classList.toggle("on", Boolean(s.shm_attached && s.daemon_ready));
   document.getElementById("led-stream").classList.toggle("amber-on", streamIsActive);
   document.getElementById("led-midi-in").classList.toggle("on", Boolean(s.midi_in_active));
@@ -798,7 +798,10 @@ function applyState(s) {
   }
 }
 
+let pollInFlight = false;
 async function pollState() {
+  if (pollInFlight) return;
+  pollInFlight = true;
   try {
     const res = await fetch("/api/state", { headers: apiHeaders() });
     if (res.status === 401) {
@@ -807,7 +810,9 @@ async function pollState() {
       return;
     }
     if (res.ok) applyState(await res.json());
-  } catch (_) {}
+  } catch (_) {} finally {
+    pollInFlight = false;
+  }
 }
 
 document.getElementById("net-save").addEventListener("click", async () => {

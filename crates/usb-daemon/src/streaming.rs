@@ -7,13 +7,18 @@ use shared_ipc::{
     MAX_BUFFER_SIZE, NUM_IN_CHANNELS, NamedEvent, SharedMemoryRegion,
 };
 use windows::Win32::Devices::Usb::{
-    USBD_ISO_PACKET_DESCRIPTOR, USBD_PIPE_TYPE, WINUSB_PIPE_INFORMATION, WinUsb_GetOverlappedResult,
-    WinUsb_ReadIsochPipeAsap, WinUsb_RegisterIsochBuffer, WinUsb_UnregisterIsochBuffer,
-    WinUsb_WriteIsochPipeAsap,
+    USBD_ISO_PACKET_DESCRIPTOR, USBD_PIPE_TYPE, WINUSB_PIPE_INFORMATION, WinUsb_AbortPipe,
+    WinUsb_GetOverlappedResult, WinUsb_ReadIsochPipeAsap, WinUsb_RegisterIsochBuffer,
+    WinUsb_UnregisterIsochBuffer, WinUsb_WriteIsochPipeAsap,
 };
-use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE, WAIT_OBJECT_0,
+};
 use windows::Win32::System::IO::OVERLAPPED;
-use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, ResetEvent,
+    SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
+};
 
 use crate::dsp::DspEngine;
 use crate::error::DaemonError;
@@ -35,10 +40,11 @@ struct IsochEndpoint {
 /// Pre-allocated, registered WinUSB isochronous transfer slot.
 struct IsochSlot {
     iface_handle: windows::Win32::Devices::Usb::WINUSB_INTERFACE_HANDLE,
+    pipe_id: u8,
     isoch_handle: *mut c_void,
     buffer: Vec<u8>,
     packets: Vec<USBD_ISO_PACKET_DESCRIPTOR>,
-    overlapped: OVERLAPPED,
+    overlapped: Box<OVERLAPPED>,
     event: HANDLE,
 }
 
@@ -62,11 +68,12 @@ impl IsochSlot {
         }
 
         let event = unsafe { CreateEventW(None, true, false, None)? };
-        let mut overlapped = OVERLAPPED::default();
+        let mut overlapped = Box::new(OVERLAPPED::default());
         overlapped.hEvent = event;
 
         Ok(Self {
             iface_handle,
+            pipe_id,
             isoch_handle,
             buffer,
             packets: vec![USBD_ISO_PACKET_DESCRIPTOR::default(); num_packets],
@@ -96,7 +103,7 @@ impl IsochSlot {
                 len,
                 continue_stream,
                 &mut self.packets,
-                Some(&self.overlapped),
+                Some(self.overlapped.as_ref()),
             )
         };
         check_async_result(res)
@@ -110,7 +117,7 @@ impl IsochSlot {
                 0,
                 len_bytes as u32,
                 continue_stream,
-                Some(&self.overlapped),
+                Some(self.overlapped.as_ref()),
             )
         };
         check_async_result(res)
@@ -119,13 +126,15 @@ impl IsochSlot {
     #[inline]
     fn wait_complete(&mut self) -> Result<u32, DaemonError> {
         unsafe {
-            let _ = WaitForSingleObject(self.event, 100);
+            if WaitForSingleObject(self.event, 100) != WAIT_OBJECT_0 {
+                return Err(DaemonError::Win32(windows::core::Error::from_win32()));
+            }
             let mut transferred = 0u32;
             WinUsb_GetOverlappedResult(
                 self.iface_handle,
-                &self.overlapped,
+                self.overlapped.as_ref(),
                 &mut transferred,
-                true,
+                false,
             )?;
             Ok(transferred)
         }
@@ -135,6 +144,8 @@ impl IsochSlot {
 impl Drop for IsochSlot {
     fn drop(&mut self) {
         unsafe {
+            let _ = WinUsb_AbortPipe(self.iface_handle, self.pipe_id);
+            let _ = WaitForSingleObject(self.event, 100);
             let _ = WinUsb_UnregisterIsochBuffer(self.isoch_handle);
             let _ = CloseHandle(self.event);
         }
@@ -244,8 +255,10 @@ pub fn run_usb_isoch_loop(
     }
 
     // Pre-allocate frame staging buffers and DSP engine before entering real-time loop.
-    let mut in_frames = [[0i32; NUM_IN_CHANNELS]; MAX_BUFFER_SIZE];
+    let mut in_frames = [[0i32; NUM_IN_CHANNELS]; MAX_BUFFER_SIZE * 2];
     let mut out_frames = [[0i32; NUM_IN_CHANNELS]; MAX_BUFFER_SIZE];
+    let out_frame_bytes = out_ep.bytes_per_sample * NUM_IN_CHANNELS;
+    let out_slot_frames = (out_xfer_bytes / out_frame_bytes).clamp(1, MAX_BUFFER_SIZE);
     let mut dsp = DspEngine::new();
 
     let _mmcss = MmcssGuard::enter_pro_audio()?;
@@ -263,52 +276,84 @@ pub fn run_usb_isoch_loop(
 
     let mut slot_idx = 0usize;
     let mut pending_in_frames = 0usize;
+    let mut active_sr = sample_rate;
 
     // --- HOT PATH: ZERO ALLOCATIONS, ZERO LOCKS, ZERO PRINTLN ---
     while running.load(Ordering::Relaxed) {
+        let cur_sr = region.header.sample_rate.load(Ordering::Relaxed);
+        if cur_sr != active_sr {
+            let _ = uac2::set_sample_rate(dev, uac2::UNIT_CLOCK_SOURCE, cur_sr);
+            active_sr = cur_sr;
+        }
         let block_frames = (region.header.buffer_size.load(Ordering::Relaxed) as usize)
             .clamp(64, MAX_BUFFER_SIZE);
 
         let in_slot = &mut in_slots[slot_idx];
-        let transferred = match in_slot.wait_complete() {
-            Ok(n) => n as usize,
+        match in_slot.wait_complete() {
+            Ok(_) => {
+                for pkt in &in_slot.packets {
+                    if pkt.Status == 0 && pkt.Length > 0 {
+                        let start = pkt.Offset as usize;
+                        let end = start.saturating_add(pkt.Length as usize).min(in_slot.buffer.len());
+                        if start < end && pending_in_frames < in_frames.len() {
+                            let decoded = decode_usb_to_i32_frames(
+                                &in_slot.buffer[start..end],
+                                in_ep.bytes_per_sample,
+                                &mut in_frames[pending_in_frames..],
+                            );
+                            pending_in_frames += decoded;
+                        }
+                    }
+                }
+            }
             Err(_) => {
                 region.header.xrun_in_count.fetch_add(1, Ordering::Relaxed);
-                0
             }
-        };
-
-        let decoded = decode_usb_to_i32_frames(
-            &in_slot.buffer[..transferred.min(in_slot.buffer.len())],
-            in_ep.bytes_per_sample,
-            &mut in_frames[pending_in_frames..],
-        );
-        pending_in_frames += decoded;
+        }
 
         // Re-queue Isoch IN immediately to keep USB pipeline full.
         let _ = in_slot.queue_read(true);
 
+        // Keep Isoch OUT pipeline full on every USB tick.
+        let active = region.header.stream_active.load(Ordering::Acquire);
+        let out_slot = &mut out_slots[slot_idx];
+        let _ = out_slot.wait_complete();
+        if active {
+            let popped = region.out_ring.pop_interleaved(&mut out_frames[..out_slot_frames]);
+            if popped < out_slot_frames {
+                for f in &mut out_frames[popped..out_slot_frames] {
+                    *f = [0; NUM_IN_CHANNELS];
+                }
+                region.header.xrun_out_count.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            for f in &mut out_frames[..out_slot_frames] {
+                *f = [0; NUM_IN_CHANNELS];
+            }
+        }
+        let encoded_bytes = encode_i32_frames_to_usb(
+            &out_frames[..out_slot_frames],
+            out_ep.bytes_per_sample,
+            &mut out_slot.buffer,
+        );
+        let _ = out_slot.queue_write(encoded_bytes.max(out_packet_bytes), true);
+
         // When at least `block_frames` have arrived from hardware, commit a block to IPC.
-        if pending_in_frames >= block_frames {
-            let active = region.header.stream_active.load(Ordering::Acquire);
+        while pending_in_frames >= block_frames {
             if active {
                 let pushed = region.in_ring.push_interleaved(&in_frames[..block_frames]);
                 if pushed < block_frames {
                     region.header.xrun_in_count.fetch_add(1, Ordering::Relaxed);
                 }
-
-                let popped = region.out_ring.pop_interleaved(&mut out_frames[..block_frames]);
-                if popped < block_frames {
-                    for f in &mut out_frames[popped..block_frames] {
-                        *f = [0; NUM_IN_CHANNELS];
-                    }
-                    region.header.xrun_out_count.fetch_add(1, Ordering::Relaxed);
-                }
-            } else {
-                for f in &mut out_frames[..block_frames] {
-                    *f = [0; NUM_IN_CHANNELS];
-                }
             }
+
+            // Run zero-alloc DSP metering & triggered oscilloscope BEFORE shifting `in_frames`.
+            dsp.process_and_publish(
+                &in_frames[..block_frames],
+                &out_frames[..out_slot_frames.min(block_frames)],
+                active_sr,
+                &region.header,
+            );
 
             // Shift any remainder frames down in `in_frames` (zero-alloc).
             let rem = pending_in_frames - block_frames;
@@ -316,24 +361,6 @@ pub fn run_usb_isoch_loop(
                 in_frames.copy_within(block_frames..pending_in_frames, 0);
             }
             pending_in_frames = rem;
-
-            // Encode and queue Isoch OUT block.
-            let out_slot = &mut out_slots[slot_idx];
-            let _ = out_slot.wait_complete();
-            let encoded_bytes = encode_i32_frames_to_usb(
-                &out_frames[..block_frames],
-                out_ep.bytes_per_sample,
-                &mut out_slot.buffer,
-            );
-            let _ = out_slot.queue_write(encoded_bytes.max(out_packet_bytes), true);
-
-            // Run zero-alloc DSP metering & triggered oscilloscope
-            dsp.process_and_publish(
-                &in_frames[..block_frames],
-                &out_frames[..block_frames],
-                region.header.sample_rate.load(Ordering::Relaxed),
-                &region.header,
-            );
 
             // Publish sequence + QPC timestamp and wake ASIO callback thread.
             region.header.sequence_number.fetch_add(1, Ordering::Release);
@@ -364,6 +391,24 @@ pub fn run_dry_run_loop(
     let mut dsp = DspEngine::new();
     region.header.daemon_ready.store(true, Ordering::Release);
 
+    let timer = unsafe {
+        CreateWaitableTimerExW(
+            None,
+            None,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS.0,
+        )?
+    };
+    struct TimerGuard(HANDLE);
+    impl Drop for TimerGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let _timer_guard = TimerGuard(timer);
+
     let mut next_tick_ns = qpc_now_ns();
 
     // --- HOT PATH: ZERO ALLOCATIONS, ZERO LOCKS, ZERO PRINTLN ---
@@ -375,17 +420,16 @@ pub fn run_dry_run_loop(
         let period_ns = (block_frames as u64) * 1_000_000_000u64 / sample_rate;
         next_tick_ns += period_ns;
 
-        // Coarse sleep when > 2 ms remaining, then spin for sub-ms accuracy.
-        loop {
-            let now = qpc_now_ns();
-            if now >= next_tick_ns || !running.load(Ordering::Relaxed) {
-                break;
-            }
-            let remaining_ns = next_tick_ns - now;
-            if remaining_ns > 2_000_000 {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            } else {
-                std::hint::spin_loop();
+        let now = qpc_now_ns();
+        if now > next_tick_ns + period_ns * 2 {
+            // Prevent burst storm after sleep/stall.
+            next_tick_ns = now;
+        } else if next_tick_ns > now {
+            let wait_100ns = -(((next_tick_ns - now) / 100).max(1) as i64);
+            unsafe {
+                if SetWaitableTimer(timer, &wait_100ns, 0, None, None, false).is_ok() {
+                    let _ = WaitForSingleObject(timer, 100);
+                }
             }
         }
 

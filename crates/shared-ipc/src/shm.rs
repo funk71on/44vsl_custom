@@ -76,15 +76,14 @@ impl SharedMemoryRegion {
             }
         } else {
             let region = unsafe { ptr.as_ref() };
-            if region.header.magic != SHM_MAGIC || region.header.version != SHM_VERSION {
+            let magic = region.header.magic;
+            let version = region.header.version;
+            if magic != SHM_MAGIC || version != SHM_VERSION {
                 unsafe {
                     let _ = UnmapViewOfFile(view);
                     let _ = CloseHandle(handle);
                 }
-                return Err(IpcError::IncompatibleLayout {
-                    magic: region.header.magic,
-                    version: region.header.version,
-                });
+                return Err(IpcError::IncompatibleLayout { magic, version });
             }
         }
 
@@ -118,15 +117,14 @@ impl SharedMemoryRegion {
             .ok_or(IpcError::NullMapping)?;
 
         let region = unsafe { ptr.as_ref() };
-        if region.header.magic != SHM_MAGIC || region.header.version != SHM_VERSION {
+        let magic = region.header.magic;
+        let version = region.header.version;
+        if magic != SHM_MAGIC || version != SHM_VERSION {
             unsafe {
                 let _ = UnmapViewOfFile(view);
                 let _ = CloseHandle(handle);
             }
-            return Err(IpcError::IncompatibleLayout {
-                magic: region.header.magic,
-                version: region.header.version,
-            });
+            return Err(IpcError::IncompatibleLayout { magic, version });
         }
 
         Ok(Self { handle, view, ptr })

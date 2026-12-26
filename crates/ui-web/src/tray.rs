@@ -3,8 +3,8 @@ use std::mem::size_of;
 use windows::core::{PCWSTR, w};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
@@ -23,8 +23,11 @@ const ID_TRAY_OPEN: usize = 1001;
 const ID_TRAY_EXIT: usize = 1002;
 
 pub fn open_control_panel_url(url: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = std::process::Command::new("cmd")
         .args(["/C", "start", url])
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }
 
@@ -212,17 +215,17 @@ unsafe fn create_44vsl_tray_icon() -> HICON {
         }
     }
 
-    let hbm_mask = CreateCompatibleDC(None);
+    let hbm_mask = CreateBitmap(W, H, 1, 1, None);
     let icon_info = ICONINFO {
         fIcon: true.into(),
         xHotspot: 0,
         yHotspot: 0,
-        hbmMask: hbm_color,
+        hbmMask: hbm_mask,
         hbmColor: hbm_color,
     };
     let hicon = CreateIconIndirect(&icon_info).unwrap_or_default();
 
-    let _ = DeleteDC(hbm_mask);
+    let _ = DeleteObject(hbm_mask);
     let _ = DeleteObject(hbm_color);
     let _ = DeleteDC(hdc);
     hicon

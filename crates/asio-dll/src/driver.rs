@@ -313,7 +313,12 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> ASIOError {
     guard_asio(|| {
         let drv = &mut *(this as *mut AsioDriverObject);
         if drv.worker.is_some() {
-            return ASE_OK;
+            if drv.running.load(Ordering::Acquire) {
+                return ASE_OK;
+            }
+            if let Some(handle) = drv.worker.take() {
+                let _ = handle.join();
+            }
         }
         let (Some(shm), Some(evt), Some(buffers), Some(callbacks)) = (
             drv.shm.clone(),
@@ -328,10 +333,13 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> ASIOError {
         let block_size = drv.active_buffer_size;
         let active_sr = shm.region().header.sample_rate.load(Ordering::Acquire);
         let supports_time_info = drv.supports_time_info;
+        for page in &mut buffers.out_pages {
+            for ch in page {
+                ch.fill(0);
+            }
+        }
         let bufs_ptr = (&mut **buffers) as *mut PreallocatedBuffers as usize;
 
-        shm.region().in_ring.reset();
-        shm.region().out_ring.reset();
         // Pre-roll 1 silent block into out_ring so the first Isoch tick never underruns.
         let silent = [0i32; MAX_BUFFER_SIZE];
         let _ = shm.region().out_ring.push_planar(
@@ -359,12 +367,16 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> ASIOError {
 
                 // --- REAL-TIME CALLBACK LOOP: ZERO ALLOCATIONS, ZERO LOCKS ---
                 while running.load(Ordering::Relaxed) {
-                    // If UI changed sample rate or buffer size, ask DAW to reset cleanly.
+                    // If UI changed sample rate or buffer size, ask DAW to reset cleanly
+                    // from a helper thread so synchronous ASIOStop() cannot self-join deadlock.
                     let cur_sr = region.header.sample_rate.load(Ordering::Relaxed);
                     let cur_bs = region.header.buffer_size.load(Ordering::Relaxed) as usize;
                     if cur_sr != active_sr || cur_bs != block_size {
+                        running.store(false, Ordering::Release);
                         if let Some(msg_cb) = callbacks.asioMessage {
-                            msg_cb(K_ASIO_RESET_REQUEST, 0, null_mut(), null_mut());
+                            std::thread::spawn(move || {
+                                msg_cb(K_ASIO_RESET_REQUEST, 0, null_mut(), null_mut());
+                            });
                         }
                         break;
                     }
@@ -374,6 +386,18 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> ASIOError {
                                 break;
                             }
                             let [in0, in1, in2, in3] = &mut bufs.in_pages[db_idx];
+                            // If events coalesced and > 2 blocks accumulated, drain excess to stay low-latency.
+                            while region.in_ring.available_read() > block_size * 2 {
+                                let _ = region.in_ring.pop_planar(
+                                    [
+                                        &mut in0[..block_size],
+                                        &mut in1[..block_size],
+                                        &mut in2[..block_size],
+                                        &mut in3[..block_size],
+                                    ],
+                                    block_size,
+                                );
+                            }
                             let popped = region.in_ring.pop_planar(
                                 [
                                     &mut in0[..block_size],
@@ -689,24 +713,29 @@ unsafe extern "system" fn asio_create_buffers(
         shm.region().header.buffer_size.store(bsize, Ordering::Release);
         drv.active_buffer_size = bsize as usize;
 
-        let mut bufs = PreallocatedBuffers::new_boxed();
         let infos = std::slice::from_raw_parts_mut(buffer_infos, num_channels as usize);
+        for info in infos.iter() {
+            let ch = info.channelNum as usize;
+            if info.isInput == ASIO_TRUE {
+                if ch >= NUM_IN_CHANNELS {
+                    return ASE_INVALID_PARAMETER;
+                }
+            } else if ch >= NUM_OUT_CHANNELS {
+                return ASE_INVALID_PARAMETER;
+            }
+        }
+
+        let mut bufs = PreallocatedBuffers::new_boxed();
         drv.active_in_mask = [false; NUM_IN_CHANNELS];
         drv.active_out_mask = [false; NUM_OUT_CHANNELS];
 
         for info in infos {
             let ch = info.channelNum as usize;
             if info.isInput == ASIO_TRUE {
-                if ch >= NUM_IN_CHANNELS {
-                    return ASE_INVALID_PARAMETER;
-                }
                 drv.active_in_mask[ch] = true;
                 info.buffers[0] = bufs.in_pages[0][ch].as_mut_ptr() as *mut c_void;
                 info.buffers[1] = bufs.in_pages[1][ch].as_mut_ptr() as *mut c_void;
             } else {
-                if ch >= NUM_OUT_CHANNELS {
-                    return ASE_INVALID_PARAMETER;
-                }
                 drv.active_out_mask[ch] = true;
                 info.buffers[0] = bufs.out_pages[0][ch].as_mut_ptr() as *mut c_void;
                 info.buffers[1] = bufs.out_pages[1][ch].as_mut_ptr() as *mut c_void;

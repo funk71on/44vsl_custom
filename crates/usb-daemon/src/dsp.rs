@@ -50,6 +50,8 @@ pub struct ChannelMeter {
     ms_energy: f64,
     peak_hold_db: f32,
     peak_hold_elapsed_sec: f32,
+    cached_sr: u32,
+    cached_alpha: f64,
     pub clip_latched: bool,
 }
 
@@ -59,6 +61,8 @@ impl ChannelMeter {
             ms_energy: 0.0,
             peak_hold_db: DB_FLOOR,
             peak_hold_elapsed_sec: 0.0,
+            cached_sr: 0,
+            cached_alpha: 0.0,
             clip_latched: false,
         }
     }
@@ -75,8 +79,12 @@ impl ChannelMeter {
             return (DB_FLOOR, self.peak_hold_db, ms_to_dbfs(self.ms_energy, false));
         }
 
-        let sr = sample_rate.max(1) as f64;
-        let alpha = 1.0 - (-1.0 / (TAU_RMS_SEC * sr)).exp();
+        let sr = sample_rate.max(1);
+        if self.cached_sr != sr {
+            self.cached_sr = sr;
+            self.cached_alpha = 1.0 - (-1.0 / (TAU_RMS_SEC * (sr as f64))).exp();
+        }
+        let alpha = self.cached_alpha;
         let one_minus_alpha = 1.0 - alpha;
 
         let mut max_abs: f32 = 0.0;
@@ -194,6 +202,7 @@ pub struct DspEngine {
     out_meters: [ChannelMeter; NUM_OUT_CHANNELS],
     scope: ScopeCapture,
     scratch: [f32; shared_ipc::MAX_BUFFER_SIZE],
+    scope_samples_since_pub: u32,
 }
 
 impl DspEngine {
@@ -203,6 +212,7 @@ impl DspEngine {
             out_meters: [ChannelMeter::new(); NUM_OUT_CHANNELS],
             scope: ScopeCapture::new(),
             scratch: [0.0; shared_ipc::MAX_BUFFER_SIZE],
+            scope_samples_since_pub: 0,
         }
     }
 
@@ -268,10 +278,15 @@ impl DspEngine {
             }
         }
 
-        let trig_lvl = f32::from_bits(header.scope_trigger_level_bits.load(Ordering::Relaxed));
-        let auto_mode = header.scope_auto_trigger.load(Ordering::Relaxed);
-        self.scope
-            .publish_triggered(trig_lvl, auto_mode, &header.scope_samples_bits);
+        self.scope_samples_since_pub = self.scope_samples_since_pub.saturating_add(count as u32);
+        let pub_interval = (sample_rate / 30).max(1);
+        if self.scope_samples_since_pub >= pub_interval {
+            self.scope_samples_since_pub = 0;
+            let trig_lvl = f32::from_bits(header.scope_trigger_level_bits.load(Ordering::Relaxed));
+            let auto_mode = header.scope_auto_trigger.load(Ordering::Relaxed);
+            self.scope
+                .publish_triggered(trig_lvl, auto_mode, &header.scope_samples_bits);
+        }
     }
 }
 

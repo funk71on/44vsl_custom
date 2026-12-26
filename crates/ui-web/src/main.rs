@@ -520,7 +520,7 @@ fn serve_http_loop(
             }
             (Method::Post, "/api/control") => {
                 let mut buf = String::new();
-                let _ = std::io::Read::read_to_string(request.as_reader(), &mut buf);
+                let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 65_536), &mut buf);
                 if let (Some(region), Ok(ctrl)) =
                     (shm.as_ref(), serde_json::from_str::<ControlRequest>(&buf))
                 {
@@ -532,7 +532,7 @@ fn serve_http_loop(
             }
             (Method::Post, "/api/network_config") => {
                 let mut buf = String::new();
-                let _ = std::io::Read::read_to_string(request.as_reader(), &mut buf);
+                let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 65_536), &mut buf);
                 if let Ok(new_cfg) = serde_json::from_str::<UiNetworkConfig>(&buf) {
                     if save_network_config(&new_cfg).is_ok() {
                         if let Ok(mut guard) = net_cfg.lock() {
@@ -603,7 +603,12 @@ fn main() {
 
     tray::run_tray_loop("http://127.0.0.1:4400");
     if let Some(mut child) = daemon_child.take() {
-        let _ = child.kill();
+        let stream_busy = SharedMemoryRegion::open()
+            .map(|s| s.region().header.stream_active.load(Ordering::Acquire))
+            .unwrap_or(false);
+        if !stream_busy {
+            let _ = child.kill();
+        }
     }
 }
 
