@@ -254,6 +254,16 @@ unsafe extern "system" fn asio_release(this: *mut c_void) -> u32 {
 unsafe extern "system" fn asio_init(this: *mut c_void, _sys_handle: *mut c_void) -> ASIOBool {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let drv = &mut *(this as *mut AsioDriverObject);
+        if SharedMemoryRegion::open().is_err() {
+            // Auto-launch 44vsl_daemon.exe silently if located next to 44vsl_asio.dll
+            try_launch_sibling_daemon();
+            for _ in 0..10 {
+                if SharedMemoryRegion::open().is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         match SharedMemoryRegion::open() {
             Ok(shm) => {
                 drv.shm = Some(Arc::new(shm));
@@ -316,11 +326,23 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> ASIOError {
         };
 
         let block_size = drv.active_buffer_size;
+        let active_sr = shm.region().header.sample_rate.load(Ordering::Acquire);
         let supports_time_info = drv.supports_time_info;
         let bufs_ptr = (&mut **buffers) as *mut PreallocatedBuffers as usize;
 
         shm.region().in_ring.reset();
         shm.region().out_ring.reset();
+        // Pre-roll 1 silent block into out_ring so the first Isoch tick never underruns.
+        let silent = [0i32; MAX_BUFFER_SIZE];
+        let _ = shm.region().out_ring.push_planar(
+            [
+                &silent[..block_size],
+                &silent[..block_size],
+                &silent[..block_size],
+                &silent[..block_size],
+            ],
+            block_size,
+        );
         shm.region().header.stream_active.store(true, Ordering::Release);
         drv.running.store(true, Ordering::Release);
         let running = drv.running.clone();
@@ -337,6 +359,15 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> ASIOError {
 
                 // --- REAL-TIME CALLBACK LOOP: ZERO ALLOCATIONS, ZERO LOCKS ---
                 while running.load(Ordering::Relaxed) {
+                    // If UI changed sample rate or buffer size, ask DAW to reset cleanly.
+                    let cur_sr = region.header.sample_rate.load(Ordering::Relaxed);
+                    let cur_bs = region.header.buffer_size.load(Ordering::Relaxed) as usize;
+                    if cur_sr != active_sr || cur_bs != block_size {
+                        if let Some(msg_cb) = callbacks.asioMessage {
+                            msg_cb(K_ASIO_RESET_REQUEST, 0, null_mut(), null_mut());
+                        }
+                        break;
+                    }
                     match evt.wait(50) {
                         Ok(WaitOutcome::Signaled) => {
                             if !running.load(Ordering::Relaxed) {
@@ -710,7 +741,44 @@ unsafe extern "system" fn asio_dispose_buffers(this: *mut c_void) -> ASIOError {
 }
 
 unsafe extern "system" fn asio_control_panel(_this: *mut c_void) -> ASIOError {
-    ASE_OK
+    guard_asio(|| {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "http://127.0.0.1:4400"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        ASE_OK
+    })
+}
+
+fn try_launch_sibling_daemon() {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut buf = [0u16; 1024];
+    let hmod = crate::MODULE_HANDLE.load(Ordering::Acquire);
+    if hmod == 0 {
+        return;
+    }
+    let len = unsafe {
+        GetModuleFileNameW(
+            windows::Win32::Foundation::HMODULE(hmod as *mut c_void),
+            &mut buf,
+        )
+    } as usize;
+    if len == 0 || len >= buf.len() {
+        return;
+    }
+    let dll_path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    if let Some(dir) = dll_path.parent() {
+        let daemon = dir.join("44vsl_daemon.exe");
+        if daemon.exists() {
+            let _ = std::process::Command::new(daemon)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+    }
 }
 
 unsafe extern "system" fn asio_future(

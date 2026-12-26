@@ -18,7 +18,7 @@ use crate::registry::{CLSID_44VSL_ASIO, SELFREG_E_CLASS};
 
 const DLL_PROCESS_ATTACH: u32 = 1;
 
-static MODULE_HANDLE: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static MODULE_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(
