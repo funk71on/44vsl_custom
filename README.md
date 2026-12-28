@@ -151,3 +151,14 @@ presonus_audiobox_44vsl_custom/
 - [x] **Windows 11 (x64)** — WinUSB + ASIO 2.3 + Web Control Panel + Standalone Installer
 - [ ] **macOS (Next)** — CoreAudio HAL / DriverKit + Control Panel *(Up Next)*
 - [ ] **Linux** — ALSA / PipeWire / JACK support *(Planned)*
+
+---
+
+## License
+
+Dual-licensed under either of:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option.
